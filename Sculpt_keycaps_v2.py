@@ -12,10 +12,10 @@ import cadquery as cq
 from OCP.BRepIntCurveSurface import BRepIntCurveSurface_Inter
 from OCP.gp import gp_Lin
 
-from OCP.BRepBuilderAPI import BRepBuilderAPI_GTransform, BRepBuilderAPI_Transform
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
 from OCP.gp import (
-    gp_Ax2, gp_Dir, gp_GTrsf, gp_Mat, gp_Pnt, gp_Trsf, gp_Vec, gp_XYZ,
+    gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec, gp_XYZ,
 )
 from OCP.BRepAdaptor import BRepAdaptor_CompCurve
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire
@@ -215,6 +215,7 @@ LG = LegendConfig()
 
 QUALITY = "production"
 INCLUDE_FN_ROW = False
+INCLUDE_SUPPORTS = True
 _QUALITY_PRESETS = {
     "draft":      {"slices": 8},
     "production": {"slices": 30},
@@ -314,8 +315,11 @@ def _apply_dimple_to_wire(wire: cq.Wire, dimple_depth: float) -> cq.Wire:
             return wire
 
         n = discretizer.NbPoints()
-        pts = TColgp_HArray1OfPnt(1, n)
-        for i in range(1, n + 1):
+        p_first = adaptor.Value(discretizer.Parameter(1))
+        p_last = adaptor.Value(discretizer.Parameter(n))
+        n_pts_used = n - 1 if p_first.Distance(p_last) <= 1e-6 else n
+        pts = TColgp_HArray1OfPnt(1, n_pts_used)
+        for i in range(1, n_pts_used + 1):
             pnt = adaptor.Value(discretizer.Parameter(i))
             x, y, z = pnt.X(), pnt.Y(), pnt.Z()
             dist = math.sqrt((x - cx) ** 2 + (y - cy) ** 2)
@@ -699,11 +703,10 @@ def make_rounded_rect_wire(w: float, h: float, r: float) -> cq.Wire:
 
     tw = w + 2.0 * r
     th = h + 2.0 * r
-    cr = min(r, tw / 2.0, th / 2.0)
-    if cr < 0.001:
-        cr = 0.001
+    cr = max(0.001, min(r, tw / 2.0 - 0.001, th / 2.0 - 0.001))
     sketch = cq.Sketch().rect(tw, th).vertices().fillet(cr)
-    return sketch._faces.Wires()[0]
+    sketch.reset()
+    return sketch.faces().vals()[0].outerWire()
 
 
 def make_profile_wire(i: int, kc: KeycapConfig, n: int,
@@ -729,7 +732,8 @@ def make_profile_wire(i: int, kc: KeycapConfig, n: int,
     if cr < 0.001:
         cr = 0.001
     sketch = cq.Sketch().rect(tw, th).vertices().fillet(cr)
-    return sketch._faces.Wires()[0]
+    sketch.reset()
+    return sketch.faces().vals()[0].outerWire()
 
 
 @_trace("build_loft")
@@ -761,6 +765,13 @@ def build_loft(kc: KeycapConfig, n: int,
         return cq.Solid.makeLoft(wires, ruled=False)
     except Exception:
         return cq.Solid.makeLoft(wires, ruled=True)
+
+
+def _validate_solid(solid: cq.Solid, label: str) -> cq.Solid:
+
+    if not solid.isValid():
+        raise RuntimeError(f"{label}: generated solid failed BRep validity check")
+    return solid
 
 
 @_trace("keycap_body")
@@ -839,13 +850,13 @@ def keycap_body(kc: KeycapConfig, n: int,
             except Exception as _e:
                 print(f"[keycap_body] emboss solid failed: {_e}")
 
-    try:
-        with _trace_block("keycap_body.final_cut"):
-            wp = cq.Workplane("XY").add(surf).cut(cq.Workplane("XY").add(cav_scaled))
-            solids = wp.solids().vals()
-            return solids[0] if solids else surf
-    except Exception:
-        return surf
+    with _trace_block("keycap_body.final_cut"):
+        wp = cq.Workplane("XY").add(surf).cut(cq.Workplane("XY").add(cav_scaled))
+        solids = wp.solids().vals()
+        if len(solids) != 1:
+            raise RuntimeError(
+                f"keycap_body: expected exactly one solid after cavity cut, got {len(solids)}")
+        return _validate_solid(solids[0], "keycap_body")
 
 
 @_trace("build_cavity_solid")
@@ -880,7 +891,14 @@ def build_cavity_solid(kc: KeycapConfig, n: int,
                             face_tilt=face_tilt, footprint_scale=kc.cavity)
         with _trace_block("build_cavity_solid.min_top_thickness"):
             cav_scaled = _apply_min_top_thickness(cav_scaled, kc, n, face_offset)
-        return cav_scaled
+        with _trace_block("build_cavity_solid.validate"):
+            cav_solids = cq.Workplane("XY").add(cav_scaled).solids().vals()
+            if len(cav_solids) != 1:
+                raise RuntimeError(
+                    f"build_cavity_solid: expected exactly one solid, got {len(cav_solids)}")
+            return _validate_solid(cav_solids[0], "build_cavity_solid")
+    except RuntimeError:
+        raise
     except Exception:
         return None
 
@@ -1021,17 +1039,21 @@ def _stem_post_single(sc: StemConfig, height: float,
             .transformed(offset=(x_off, 0, lift))
             .circle(r).extrude(height))
 
+    cut_overshoot = 0.5
+    cut_bottom = lift - cut_overshoot
+    cut_height = height + 2.0 * cut_overshoot
+
     cross_h = (cq.Workplane("XY")
-               .transformed(offset=(x_off, 0, lift))
-               .rect(sc.wing_breadth, sc.wing_thickness).extrude(height))
+               .transformed(offset=(x_off, 0, cut_bottom))
+               .rect(sc.wing_breadth, sc.wing_thickness).extrude(cut_height))
     cross_v = (cq.Workplane("XY")
-               .transformed(offset=(x_off, 0, lift))
-               .rect(sc.wing_thickness, sc.wing_breadth).extrude(height))
+               .transformed(offset=(x_off, 0, cut_bottom))
+               .rect(sc.wing_thickness, sc.wing_breadth).extrude(cut_height))
 
     cone = (cq.Workplane("XY")
-            .transformed(offset=(x_off, 0, lift))
+            .transformed(offset=(x_off, 0, cut_bottom))
             .circle(sc.wing_breadth / 2.0)
-            .workplane(offset=0.5)
+            .workplane(offset=1.0, centerOption="ProjectedOrigin")
             .circle(sc.wing_thickness / 2.0)
             .loft())
     return post.cut(cross_h).cut(cross_v).cut(cone)
@@ -1042,10 +1064,11 @@ def make_stem_post(sc: StemConfig, height: float,
 
     if spacing == 0:
         return _stem_post_single(sc, height, lift)
-    result = cq.Workplane("XY")
-    for i in (-1, 0, 1):
-        result = result.union(_stem_post_single(sc, height, lift, i * spacing))
-    return result
+    posts = [
+        _stem_post_single(sc, height, lift, i * spacing).val()
+        for i in (-1, 0, 1)
+    ]
+    return cq.Workplane("XY").newObject([cq.Compound.makeCompound(posts)])
 
 
 def _root_base_geometry(sc: StemConfig, height: float, x_off: float = 0.0) -> cq.Workplane:
@@ -1059,7 +1082,7 @@ def _root_base_geometry(sc: StemConfig, height: float, x_off: float = 0.0) -> cq
     return (cq.Workplane("XY")
             .transformed(offset=(x_off, 0, 0))
             .rect(eff, eff)
-            .workplane(offset=height)
+            .workplane(offset=height, centerOption="ProjectedOrigin")
             .rect(eff * scale_factor, eff * scale_factor)
             .loft())
 
@@ -1070,7 +1093,7 @@ def _root_transition(sc: StemConfig, x_off: float = 0.0) -> cq.Workplane:
     return (cq.Workplane("XY")
             .transformed(offset=(x_off, 0, -sc.wing_thickness))
             .circle(d / 2.0)
-            .workplane(offset=sc.wing_thickness * 2)
+            .workplane(offset=sc.wing_thickness * 2, centerOption="ProjectedOrigin")
             .circle(d / 2.0 * 1.325)
             .loft())
 
@@ -1183,20 +1206,24 @@ def make_stem(sc: StemConfig, height: float,
         d = sc.outer_diameter
         r = d / 2.0
         if spacing == 0:
-            ext = (cq.Workplane("XY")
-                   .transformed(offset=(0, 0, lift + stem_h))
-                   .circle(r).extrude(ext_h))
+            try:
+                result = (post.faces(">Z")
+                          .workplane(centerOption="CenterOfBoundBox")
+                          .circle(r).extrude(ext_h))
+            except Exception:
+                pass
         else:
-            ext = cq.Workplane("XY")
-            for i in (-1, 0, 1):
-                cyl = (cq.Workplane("XY")
-                       .transformed(offset=(i * spacing, 0, lift + stem_h))
-                       .circle(r).extrude(ext_h))
-                ext = ext.union(cyl)
-        try:
-            result = result.union(ext)
-        except Exception:
-            pass
+            exts = [
+                (cq.Workplane("XY")
+                 .transformed(offset=(i * spacing, 0, lift + stem_h))
+                 .circle(r).extrude(ext_h)).val()
+                for i in (-1, 0, 1)
+            ]
+            try:
+                ext = cq.Compound.makeCompound(exts)
+                result = cq.Workplane("XY").newObject([post.val().fuse(ext)])
+            except Exception:
+                pass
     return result
 
 
@@ -1230,12 +1257,14 @@ def make_stem_boot(sc: StemConfig, lift: float,
              .circle(stem_r).circle(inner_r)
              .extrude(tine_h))
 
+    slots = []
     for i in range(n_seg):
         a = i * 360.0 / n_seg + 360.0 / (n_seg * 2)
         slot = (cq.Workplane("XY")
+                .transformed(rotate=(0, 0, a))
                 .box(slot_t, stem_d * 2, tine_h, centered=(True, True, False)))
-        slot = slot.rotate((0, 0, 0), (0, 0, 1), a)
-        tines = tines.cut(slot)
+        slots.append(slot.val())
+    tines = tines.cut(cq.Compound.makeCompound(slots))
 
 
     ubt = bar_t * support_top_thin
@@ -1245,13 +1274,14 @@ def make_stem_boot(sc: StemConfig, lift: float,
                    .transformed(offset=(0, 0, tine_h))
                    .circle(stem_r).circle(inner_r_u)
                    .extrude(uth))
+    upper_slots = []
     for i in range(n_seg):
         a = i * 360.0 / n_seg + 360.0 / (n_seg * 2)
         slot = (cq.Workplane("XY")
-                .transformed(offset=(0, 0, tine_h))
+                .transformed(offset=(0, 0, tine_h), rotate=(0, 0, a))
                 .box(slot_t, stem_d * 2, uth, centered=(True, True, False)))
-        slot = slot.rotate((0, 0, 0), (0, 0, 1), a)
-        upper_tines = upper_tines.cut(slot)
+        upper_slots.append(slot.val())
+    upper_tines = upper_tines.cut(cq.Compound.makeCompound(upper_slots))
 
     try:
         result = foot.union(tines).union(upper_tines)
@@ -1265,14 +1295,16 @@ def make_stem_boot(sc: StemConfig, lift: float,
                          .transformed(offset=(0, 0, -extra_depth))
                          .circle(stem_r).circle(inner_r)
                          .extrude(extra_depth))
+            ext_slots = []
             for i in range(n_seg):
                 a = i * 360.0 / n_seg + 360.0 / (n_seg * 2)
                 slot_e = (cq.Workplane("XY")
-                          .transformed(offset=(0, 0, -extra_depth))
+                          .transformed(offset=(0, 0, -extra_depth),
+                                       rotate=(0, 0, a))
                           .box(slot_t, stem_d * 2, extra_depth,
                                centered=(True, True, False)))
-                slot_e = slot_e.rotate((0, 0, 0), (0, 0, 1), a)
-                tines_ext = tines_ext.cut(slot_e)
+                ext_slots.append(slot_e.val())
+            tines_ext = tines_ext.cut(cq.Compound.makeCompound(ext_slots))
             result = result.union(tines_ext)
         except Exception:
             pass
@@ -1302,9 +1334,9 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
 
 
     with _trace_block("make_keycap_boot.foot_outer"):
-        outer = (cq.Workplane("XY").sketch()
-                 .rect(tw, th).vertices().fillet(cr)
-                 .finalize().extrude(foot_h))
+        outer_sketch = (cq.Workplane("XY").sketch()
+                        .rect(tw, th).vertices().fillet(cr))
+        outer_face = outer_sketch.reset().faces().val()
     inset = r * 4.0
     iw, ih = tw - 2.0 * inset, th - 2.0 * inset
     if iw > 0.1 and ih > 0.1:
@@ -1312,16 +1344,19 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
         if icr < 0.001:
             icr = 0.001
         with _trace_block("make_keycap_boot.foot_inner"):
-            inner = (cq.Workplane("XY").sketch()
-                     .rect(iw, ih).vertices().fillet(icr)
-                     .finalize().extrude(foot_h))
+            inner_sketch = (cq.Workplane("XY").sketch()
+                            .rect(iw, ih).vertices().fillet(icr))
+            inner_wire = inner_sketch.reset().faces().val().outerWire()
         try:
             with _trace_block("make_keycap_boot.foot_cut"):
-                foot = outer.cut(inner)
+                foot_profile = cq.Face.makeFromWires(
+                    outer_face.outerWire(), [inner_wire])
+                foot = cq.Workplane("XY").newObject(
+                    [foot_profile]).extrude(foot_h)
         except Exception:
-            foot = outer
+            foot = cq.Workplane("XY").newObject([outer_face]).extrude(foot_h)
     else:
-        foot = outer
+        foot = cq.Workplane("XY").newObject([outer_face]).extrude(foot_h)
 
 
     gap    = 0.075
@@ -1365,23 +1400,21 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                         .rect(inner_w, inner_h).vertices().fillet(icr)
                         .finalize().extrude(clip_h))
 
-    def _clip_group(blk, is_upper=False):
+    def _clip_group(fins, is_upper=False):
+        if not fins:
+            return None
         co = clip_outer_u if is_upper else clip_outer_h
         ci = clip_inner_u if is_upper else clip_inner_h
+        blk = cq.Compound.makeCompound(fins)
         try:
-            blk = blk.intersect(co)
+            blk = blk.intersect(co.val())
         except Exception:
             pass
         try:
-            blk = blk.cut(ci)
+            blk = blk.cut(ci.val())
         except Exception:
             pass
         return blk
-
-    lower_side_fins = cq.Workplane("XY")
-    lower_corner_fins = cq.Workplane("XY")
-    upper_side_fins = cq.Workplane("XY")
-    upper_corner_fins = cq.Workplane("XY")
 
     corner_diag = max(w * 0.07, 0.50)
     avail_x = clip_ow - 2.0 * corner_diag
@@ -1394,6 +1427,7 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
 
 
     with _trace_block("make_keycap_boot.lower_side_fins"):
+        lower_side_fins = []
         for side in ('+Y', '-Y', '+X', '-X'):
             for i in range(n_fins):
                 if side in ('+Y', '-Y'):
@@ -1401,21 +1435,22 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                     yedge  = (hy - gap) if side == '+Y' else -(hy - gap)
                     fy_ctr = yedge - (fin_depth_y / 2.0) * (1.0 if yedge > 0 else -1.0)
                     blk = (cq.Workplane("XY")
-                           .box(fin_w, fin_depth_y, tine_h, centered=(True, True, False))
-                           .translate((xpos, fy_ctr, 0)))
+                           .transformed(offset=(xpos, fy_ctr, 0))
+                           .box(fin_w, fin_depth_y, tine_h, centered=(True, True, False)))
                 else:
                     ypos   = -avail_y / 2.0 + step_y * (i + 1)
                     xedge  = (hx - gap) if side == '+X' else -(hx - gap)
                     fx_ctr = xedge - (fin_depth_x / 2.0) * (1.0 if xedge > 0 else -1.0)
                     blk = (cq.Workplane("XY")
-                           .box(fin_depth_x, fin_w, tine_h, centered=(True, True, False))
-                           .translate((fx_ctr, ypos, 0)))
-                lower_side_fins = lower_side_fins.union(blk)
+                           .transformed(offset=(fx_ctr, ypos, 0))
+                           .box(fin_depth_x, fin_w, tine_h, centered=(True, True, False)))
+                lower_side_fins.append(blk.val())
         lower_side_fins = _clip_group(lower_side_fins)
 
 
     corner_fin_len = corner_diag * 1.35
     with _trace_block("make_keycap_boot.lower_corner_fins"):
+        lower_corner_fins = []
         for sx_s in (-1.0, 1.0):
             for sy_s in (-1.0, 1.0):
                 cx  = sx_s * (clip_ow / 2.0 - corner_diag * 0.5)
@@ -1423,14 +1458,14 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
 
                 ang = 45.0 if sx_s * sy_s > 0 else -45.0
                 blk = (cq.Workplane("XY")
-                       .box(corner_fin_len, fin_w, tine_h, centered=(True, True, False))
-                       .translate((cx, cy, 0))
-                       .rotate((cx, cy, 0), (cx, cy, 1), ang))
-                lower_corner_fins = lower_corner_fins.union(blk)
+                       .transformed(offset=(cx, cy, 0), rotate=(0, 0, ang))
+                       .box(corner_fin_len, fin_w, tine_h, centered=(True, True, False)))
+                lower_corner_fins.append(blk.val())
         lower_corner_fins = _clip_group(lower_corner_fins)
 
 
     with _trace_block("make_keycap_boot.upper_side_fins"):
+        upper_side_fins = []
         for side in ('+Y', '-Y', '+X', '-X'):
             for i in range(n_fins):
                 if side in ('+Y', '-Y'):
@@ -1438,45 +1473,45 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                     yedge  = (hy - gap) if side == '+Y' else -(hy - gap)
                     fy_ctr = yedge - (fin_depth_y * 0.85 / 2.0) * (1.0 if yedge > 0 else -1.0)
                     ublk = (cq.Workplane("XY")
+                            .transformed(offset=(xpos, fy_ctr, tine_h))
                             .box(u_fin_w, fin_depth_y * 0.85, upper_h,
-                                 centered=(True, True, False))
-                            .translate((xpos, fy_ctr, tine_h)))
+                                 centered=(True, True, False)))
                 else:
                     ypos   = -avail_y / 2.0 + step_y * (i + 1)
                     xedge  = (hx - gap) if side == '+X' else -(hx - gap)
                     fx_ctr = xedge - (fin_depth_x * 0.85 / 2.0) * (1.0 if xedge > 0 else -1.0)
                     ublk = (cq.Workplane("XY")
+                            .transformed(offset=(fx_ctr, ypos, tine_h))
                             .box(fin_depth_x * 0.85, u_fin_w, upper_h,
-                                 centered=(True, True, False))
-                            .translate((fx_ctr, ypos, tine_h)))
-                upper_side_fins = upper_side_fins.union(ublk)
+                                 centered=(True, True, False)))
+                upper_side_fins.append(ublk.val())
         upper_side_fins = _clip_group(upper_side_fins, is_upper=True)
 
 
     with _trace_block("make_keycap_boot.upper_corner_fins"):
+        upper_corner_fins = []
         for sx_s in (-1.0, 1.0):
             for sy_s in (-1.0, 1.0):
                 cx  = sx_s * (clip_ow / 2.0 - corner_diag * 0.5)
                 cy  = sy_s * (clip_oh / 2.0 - corner_diag * 0.5)
                 ang = 45.0 if sx_s * sy_s > 0 else -45.0
                 ublk = (cq.Workplane("XY")
+                        .transformed(offset=(cx, cy, tine_h), rotate=(0, 0, ang))
                         .box(corner_fin_len * 0.85, u_fin_w, upper_h,
-                             centered=(True, True, False))
-                        .translate((cx, cy, tine_h))
-                        .rotate((cx, cy, tine_h), (cx, cy, tine_h + 1), ang))
-                upper_corner_fins = upper_corner_fins.union(ublk)
+                             centered=(True, True, False)))
+                upper_corner_fins.append(ublk.val())
         upper_corner_fins = _clip_group(upper_corner_fins, is_upper=True)
 
     try:
         with _trace_block("make_keycap_boot.foot_tines_union"):
-            tines = cq.Workplane("XY")
-            tines = tines.union(lower_side_fins)
-            tines = tines.union(lower_corner_fins)
-            tines = tines.union(upper_side_fins)
-            tines = tines.union(upper_corner_fins)
-            result = foot.union(tines)
+            fin_shapes = [g for g in (lower_side_fins, lower_corner_fins,
+                                      upper_side_fins, upper_corner_fins)
+                          if g is not None]
+            result = foot.val()
+            if fin_shapes:
+                result = result.fuse(*fin_shapes)
     except Exception:
-        result = foot
+        result = foot.val()
 
 
     _w_offset = 1.5
@@ -1494,11 +1529,11 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                         .finalize().extrude(clip_h))
         try:
             with _trace_block("make_keycap_boot.boot_cut_apply"):
-                result = result.cut(boot_cut)
+                result = result.cut(boot_cut.val())
         except Exception:
             pass
 
-    solids = result.solids().vals()
+    solids = [s for s in result.Solids()]
     return solids[0] if solids else None
 
 
@@ -1596,31 +1631,32 @@ def _make_inner_label_solid(symbol: str, kb_h: float,
         eff_font = max(min(font_size, cav_h * 0.55), 1.2) * font_scale
 
         try:
-            txt = (cq.Workplane("XZ")
+            txt = (cq.Workplane("XY")
                    .text(symbol, eff_font, extrude_h,
                          halign="center", valign="center",
                          font=symbol_font))
         except Exception:
-            txt = (cq.Workplane("XZ")
+            txt = (cq.Workplane("XY")
                    .text(symbol, eff_font, extrude_h,
                          halign="center", valign="center",
                          font="Arial"))
 
 
-        t_mirror = gp_GTrsf()
-        t_mirror.SetVectorialPart(gp_Mat(1, 0, 0, 0, -1, 0, 0, 0, 1))
-        mirrored: List[cq.Solid] = []
+        oriented: List[cq.Solid] = []
         for s in txt.solids().vals():
-            mirrored.append(
-                cq.Solid(BRepBuilderAPI_GTransform(s.wrapped, t_mirror, True).Shape()))
-        if not mirrored:
+            # Rigidly orient the +Z extrusion onto the inner back wall:
+            # glyph up -> +Z, thickness -> +Y, glyph X -> -X (reads
+            # correctly from inside the cavity, mirrored from behind).
+            s_rot = rotate_solid(s, 90.0, 0.0, 180.0)
+            oriented.append(s_rot)
+        if not oriented:
             return []
 
 
         target_ymin = cav_ymax - relief_mm
 
         placed = []
-        for s in mirrored:
+        for s in oriented:
             s_rot    = rotate_solid(s, wall_angle, 0.0, 0.0)
             s_placed = translate_solid(s_rot, 0.0, 0.0, z_label)
             placed.append(s_placed)
@@ -1641,11 +1677,11 @@ def _make_homing_bump(kc: KeycapConfig, n: int,
                       z_base: float,
                       bump_w: float = 3.0,
                       bump_h: float = 0.5,
-                      bump_depth: float = 0.16,
+                      bump_depth: float = 0.61,  # 0.11 mm protrusion + 0.5 mm embed
                       bump_y_offset: float = -2.0,
                       bump_fillet: float = 0.15,
                       dimple_depth: float = 0.0,
-                      bump_embed: float = 0.05,
+                      bump_embed: float = 0.5,
                       face_tilt: float = 0.0) -> Optional[cq.Solid]:
 
 
@@ -1717,16 +1753,23 @@ def _cut_wide_support_notches(wedge: cq.Workplane,
 
     angle = -side * math.degrees(math.atan2(support_height, 2.0 * half_depth))
     depth = depth / math.cos(math.radians(angle)) + 2.0 * height
-    epsilon = 0.001
+    epsilon = 0.5
+    theta = math.radians(angle)
+    # The original cutter was rotated about the global origin after a
+    # -epsilon shift, so bake that shift into the plane origin and let a
+    # single transformed() call place the box.
+    notch_y = side * half_depth + epsilon * math.sin(theta)
+    notch_z = -support_height - epsilon * math.cos(theta)
+    tools = []
     for sign in (-1.0, 1.0):
         tool = (cq.Workplane("XY")
+                .transformed(offset=(sign * center_x, notch_y, notch_z),
+                             rotate=(angle, 0, 0))
                 .box(width, depth, height + epsilon,
-                     centered=(True, True, False))
-                .translate((0, 0, -epsilon))
-                .rotate((0, 0, 0), (1, 0, 0), angle)
-                .translate((sign * center_x, side * half_depth,
-                            -support_height)))
-        wedge = wedge.cut(tool)
+                     centered=(True, True, False)))
+        tools.append(tool.val())
+    if tools:
+        wedge = wedge.cut(cq.Compound.makeCompound(tools))
     return wedge
 
 
@@ -1868,6 +1911,7 @@ def build_keycap(
     homing_bump: bool = False,
     support_angle: Optional[float] = None,
     support_direction: Optional[int] = None,
+    include_supports: bool = True,
 ) -> List[cq.Solid]:
 
 
@@ -1878,20 +1922,26 @@ def build_keycap(
     parts: List[cq.Solid] = []
 
 
-    with _trace_block("build_keycap.stem_boot_build"):
-        sb = make_stem_boot(sc, lift=sb_h, support_top_thin=kc.support_top_thin)
-    _sb_solids_below = []
-    if sb is not None:
-        with _trace_block("build_keycap.stem_boot_unpack"):
-            for s in sb.solids().vals():
-                parts.append(s)
+    if include_supports:
+        with _trace_block("build_keycap.stem_boot_build"):
+            sb = make_stem_boot(sc, lift=sb_h, support_top_thin=kc.support_top_thin)
+        _sb_solids_below = []
+        if sb is not None:
+            with _trace_block("build_keycap.stem_boot_unpack"):
+                for s in sb.solids().vals():
+                    parts.append(s)
+    else:
+        sb = None
 
 
-    with _trace_block("build_keycap.keycap_boot_build"):
-        kb = make_keycap_boot(kc, unit, kb_h, kc.support_top_thin,
-                              top_extension=skirt_lift)
-    if kb is not None:
-        parts.append(kb)
+    if include_supports:
+        with _trace_block("build_keycap.keycap_boot_build"):
+            kb = make_keycap_boot(kc, unit, kb_h, kc.support_top_thin,
+                                  top_extension=skirt_lift)
+        if kb is not None:
+            parts.append(kb)
+    else:
+        kb = None
 
 
     with _trace_block("build_keycap.cavity_build_once"):
@@ -1928,15 +1978,14 @@ def build_keycap(
             hb = _make_homing_bump(kc, n, skirt_face_offset, face_angle, skirt_z_base,
                                    dimple_depth=dimple_depth, face_tilt=face_tilt)
         if hb is not None:
-            try:
-                with _trace_block("build_keycap.homing_bump_union"):
-                    body_wp = cq.Workplane("XY").add(body).union(cq.Workplane("XY").add(hb))
-                    body_solids = body_wp.solids().vals()
-                    if body_solids:
-                        body = body_solids[0]
-            except Exception:
-
-                parts.append(hb)
+            with _trace_block("build_keycap.homing_bump_union"):
+                body_wp = cq.Workplane("XY").add(body).union(cq.Workplane("XY").add(hb))
+                body_solids = body_wp.solids().vals()
+                if len(body_solids) != 1:
+                    raise RuntimeError(
+                        "build_keycap homing bump: expected exactly one solid after union, "
+                        f"got {len(body_solids)}")
+                body = _validate_solid(body_solids[0], "build_keycap.homing_bump")
 
     body_index = len(parts)
     parts.append(body)
@@ -1946,25 +1995,26 @@ def build_keycap(
     stem_extra_h = face_offset[2] + kc.base_width
     with _trace_block("build_keycap.stem_build"):
         stem_wp = make_stem(sc, height=stem_extra_h, spacing=spacing, lift=sb_h)
-    if stem_clip_sol is not None:
-        try:
-            with _trace_block("build_keycap.stem_clip"):
-                stem_clipped = (cq.Workplane("XY").add(stem_wp)
-                                .intersect(cq.Workplane("XY").add(stem_clip_sol)))
-                for s in stem_clipped.solids().vals():
-                    parts.append(s)
-        except Exception:
-            for s in stem_wp.solids().vals():
-                parts.append(s)
-    else:
-        for s in stem_wp.solids().vals():
-            parts.append(s)
+    if stem_clip_sol is None:
+        raise RuntimeError("build_keycap: stem clipping requires a valid cavity solid")
+    with _trace_block("build_keycap.stem_clip"):
+        stem_clipped = (cq.Workplane("XY").add(stem_wp)
+                        .intersect(cq.Workplane("XY").add(stem_clip_sol)))
+        stem_solids = stem_clipped.solids().vals()
+        if len(stem_solids) != 1:
+            raise RuntimeError(
+                "build_keycap stem clip: expected exactly one solid after clipping, "
+                f"got {len(stem_solids)}")
+        parts.append(_validate_solid(stem_solids[0], "build_keycap.stem_clip"))
 
 
     with _trace_block("build_keycap.stem_body_fillet"):
         functional_body = _join_stem_to_body(
             body, parts[body_index + 1:], sc, spacing, sb_h, inner_label, cav_sol)
         parts[body_index:] = [functional_body]
+
+    if not include_supports:
+        return parts
 
     th_w = kc.base_width + kc.base_r * 2.0
     tw_w = th_w * max(unit, 1.0)
@@ -2089,17 +2139,18 @@ def build_keycap(
               .transformed(offset=(ox, 0, ext_bottom))
               .circle(stem_r_sb).circle(inner_r_ext)
               .extrude(ext_h_full))
+        slots = []
         for i in range(n_seg_ext):
             a = i * 360.0 / n_seg_ext + 360.0 / (n_seg_ext * 2)
             slot = (cq.Workplane("XY")
-                    .transformed(offset=(ox, 0, ext_bottom))
+                    .transformed(offset=(ox, 0, ext_bottom), rotate=(0, 0, a))
                     .box(slot_t_ext, stem_d_sb * 2, ext_h_full,
                          centered=(True, True, False)))
-            slot = slot.rotate((ox, 0, ext_bottom), (ox, 0, ext_bottom + 1), a)
-            try:
-                te = te.cut(slot)
-            except Exception:
-                pass
+            slots.append(slot.val())
+        try:
+            te = te.cut(cq.Compound.makeCompound(slots))
+        except Exception:
+            pass
         return te
 
     if ext_h > 0.1:
@@ -2131,6 +2182,7 @@ def build_keycap(
     foot_r_sb_fe = stem_r_sb + t_sb
     foot_inner_r_fe = max(foot_r_sb_fe - t_sb, 0.5)
     foot_ext_h = abs(ext_bottom)
+    foot_ext_h_full = foot_ext_h + overlap
 
     if foot_ext_h > 0.1:
         with _trace_block("build_keycap.foot_extension"):
@@ -2138,18 +2190,21 @@ def build_keycap(
                 foot_ext = (cq.Workplane("XY")
                             .transformed(offset=(0, 0, ext_bottom))
                             .circle(foot_r_sb_fe).circle(foot_inner_r_fe)
-                            .extrude(foot_ext_h))
+                            .extrude(foot_ext_h_full))
+                foot_ext_shape = foot_ext.val()
             else:
-                foot_ext = cq.Workplane("XY")
+                foot_ext_solids = []
                 for xi in (-1, 0, 1):
                     _f = (cq.Workplane("XY")
                           .transformed(offset=(xi * spacing, 0, ext_bottom))
                           .circle(foot_r_sb_fe).circle(foot_inner_r_fe)
-                          .extrude(foot_ext_h))
-                    foot_ext = foot_ext.union(_f)
+                          .extrude(foot_ext_h_full))
+                    foot_ext_solids.append(_f.val())
+                foot_ext_shape = cq.Compound.makeCompound(foot_ext_solids)
             try:
-                foot_ext_clipped = foot_ext.intersect(wedge_for_stem)
-                for s in foot_ext_clipped.solids().vals():
+                foot_ext_clipped = foot_ext_shape.intersect(
+                    wedge_for_stem.val())
+                for s in foot_ext_clipped.Solids():
                     parts.append(s)
             except Exception:
                 pass
@@ -2220,6 +2275,7 @@ def _build_hand_solids(
     key_face_tilt: Optional[List[List[float]]] = None,
     thumb_sweep: Optional[List[Tuple[float, float]]] = None,
     thumb_face_tilt: Optional[List[float]] = None,
+    include_supports: bool = True,
 ) -> List[cq.Solid]:
 
 
@@ -2300,7 +2356,8 @@ def _build_hand_solids(
                                  face_tilt=_face_tilt,
                                  inner_label=_label_sym, homing_bump=_is_homing,
                                  support_angle=_row_supports[j][i]["angle"],
-                                 support_direction=_row_supports[j][i]["direction"])
+                                 support_direction=_row_supports[j][i]["direction"],
+                                 include_supports=include_supports)
 
             dx = i * lc.unit
             dy = j * -lc.unit
@@ -2332,7 +2389,8 @@ def _build_hand_solids(
                              face_tilt=_thumb_face,
                              inner_label=_thumb_label, homing_bump=_is_homing_thumb,
                              support_angle=_thumb_supports[idx]["angle"],
-                             support_direction=_thumb_supports[idx]["direction"])
+                             support_direction=_thumb_supports[idx]["direction"],
+                             include_supports=include_supports)
         dx = base_x + idx * step_x
         for s in parts:
             all_solids.append(translate_solid(s, dx, thumb_y, 0))
@@ -2352,7 +2410,8 @@ def _build_hand_solids(
                                  face_tilt=_key_face_tilt[0][i],
                                  inner_label="F"+_LABELS_MATRIX[0][i][1:],
                                  support_angle=_row_supports[0][i]["angle"],
-                                 support_direction=_row_supports[0][i]["direction"])
+                                 support_direction=_row_supports[0][i]["direction"],
+                                 include_supports=include_supports)
             fn_dy = lc.unit
             for s in parts:
                 all_solids.append(translate_solid(s, i * lc.unit, fn_dy, 0))
@@ -2372,6 +2431,7 @@ def build_layout(
     key_face_tilt: Optional[List[List[float]]] = None,
     thumb_sweep: Optional[List[Tuple[float, float]]] = None,
     thumb_face_tilt: Optional[List[float]] = None,
+    include_supports: bool = True,
 ) -> cq.Workplane:
 
 
@@ -2394,28 +2454,31 @@ def build_layout(
     if sidemask in (1, 3):
         left = _build_hand_solids(design, lc, kc, sc, False, include_fn,
                                   key_angles, key_height, key_face_tilt,
-                                  thumb_sweep, thumb_face_tilt)
+                                  thumb_sweep, thumb_face_tilt,
+                                  include_supports=include_supports)
         dx = -lc.unit * 3.5 if sidemask == 1 else -lc.unit * 5.5
         all_solids.extend(translate_solid(s, dx, 0, 0) for s in left)
 
     if sidemask in (2, 3):
         right = _build_hand_solids(design, lc, kc, sc, True, include_fn,
                                    key_angles, key_height, key_face_tilt,
-                                   thumb_sweep, thumb_face_tilt)
+                                   thumb_sweep, thumb_face_tilt,
+                                   include_supports=include_supports)
         dx = -lc.unit * 2.5 if sidemask == 2 else lc.unit * 0.5
         all_solids.extend(translate_solid(s, dx, 0, 0) for s in right)
 
 
-    if all_solids:
-        min_z = min(s.BoundingBox().zmin for s in all_solids)
-        if min_z < -0.001:
-            all_solids = [translate_solid(s, 0, 0, -min_z) for s in all_solids]
+    if not all_solids:
+        return cq.Workplane("XY")
+    min_z = min(s.BoundingBox().zmin for s in all_solids)
+    if not include_supports or min_z < -0.001:
+        all_solids = [translate_solid(s, 0, 0, -min_z) for s in all_solids]
     return cq.Workplane("XY").newObject([cq.Compound.makeCompound(all_solids)])
-    return cq.Workplane("XY")
 
 
 def build_test_keycap(kc: KeycapConfig = KC, sc: StemConfig = SC,
-                      lc: LayoutConfig = LC) -> cq.Workplane:
+                      lc: LayoutConfig = LC,
+                      include_supports: bool = True) -> cq.Workplane:
 
     solids = build_keycap(
         kc, sc,
@@ -2426,9 +2489,10 @@ def build_test_keycap(kc: KeycapConfig = KC, sc: StemConfig = SC,
         unit=1.0,
         boot=(lc.boot_keycap, lc.boot_stem),
         face_tilt=lc.face_tilt,
+        include_supports=include_supports,
     )
     min_z = min(s.BoundingBox().zmin for s in solids)
-    if min_z < -0.001:
+    if not include_supports or min_z < -0.001:
         solids = [translate_solid(s, 0, 0, -min_z) for s in solids]
     return cq.Workplane("XY").newObject([cq.Compound.makeCompound(solids)])
 
@@ -2493,25 +2557,25 @@ if _is_cq_editor():
     )
     _preset = _QUALITY_PRESETS.get(QUALITY, _QUALITY_PRESETS["production"])
     _kc = KeycapConfig(slices=_preset["slices"])
-    _runtime_note(f"[Ergohaven] MODE={MODE!r}, QUALITY={QUALITY!r} (slices={_kc.slices}), INCLUDE_FN_ROW={INCLUDE_FN_ROW}")
+    _runtime_note(f"[Ergohaven] MODE={MODE!r}, QUALITY={QUALITY!r} (slices={_kc.slices}), INCLUDE_FN_ROW={INCLUDE_FN_ROW}, INCLUDE_SUPPORTS={INCLUDE_SUPPORTS}")
     try:
         if MODE == "single":
-            _result = build_test_keycap(_kc)
+            _result = build_test_keycap(_kc, include_supports=INCLUDE_SUPPORTS)
             _runtime_note(f"[Ergohaven] single keycap built OK")
             _show(_result, "test_keycap")
         elif MODE == "left":
             _runtime_note("[Ergohaven] building left hand layout...")
-            _result = build_layout(1, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            _result = build_layout(1, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
             _runtime_note(f"[Ergohaven] left hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "left_hand")
         elif MODE == "right":
             _runtime_note("[Ergohaven] building right hand layout...")
-            _result = build_layout(2, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            _result = build_layout(2, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
             _runtime_note(f"[Ergohaven] right hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "right_hand")
         elif MODE == "both":
             _runtime_note("[Ergohaven] building both hands layout...")
-            _result = build_layout(3, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            _result = build_layout(3, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
             _runtime_note(f"[Ergohaven] both hands built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "ergohaven")
         else:
@@ -2532,6 +2596,9 @@ elif __name__ == "__main__":
     parser.add_argument("--quality", choices=["draft", "production"],
                         default="production", help="Quality (draft=preview, production=export)")
     parser.add_argument("--fn-row", action="store_true", help="Include the F-row")
+    parser.add_argument("--fdm", "--no-supports", dest="include_supports",
+                        action="store_false", default=INCLUDE_SUPPORTS,
+                        help="Build bare keycaps without print supports (FDM mode)")
 
     parser.add_argument("--output", default=None, help="Output file (STEP/STL)")
     parser.add_argument("--slices", type=int, default=None,
@@ -2545,16 +2612,16 @@ elif __name__ == "__main__":
 
     try:
         if args.mode == "single":
-            result = build_test_keycap(kc)
+            result = build_test_keycap(kc, include_supports=args.include_supports)
             out = args.output or "test_keycap.step"
         elif args.mode == "left":
-            result = build_layout(1, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            result = build_layout(1, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
             out = args.output or "left_hand.step"
         elif args.mode == "right":
-            result = build_layout(2, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            result = build_layout(2, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
             out = args.output or "right_hand.step"
         else:
-            result = build_layout(3, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
+            result = build_layout(3, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
             out = args.output or "ergohaven_full.step"
 
         if out.endswith(".stl"):
