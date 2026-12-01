@@ -25,6 +25,10 @@ def _zmin(workplane: cq.Workplane) -> float:
     return min(s.BoundingBox().zmin for s in solids)
 
 
+def _horizontal_section(solid: cq.Solid, z: float) -> cq.Workplane:
+    return cq.Workplane("XY").add(solid).section(z)
+
+
 class SculptKeycapsTests(unittest.TestCase):
 
     def test_single_keycap_with_supports(self):
@@ -74,6 +78,92 @@ class SculptKeycapsTests(unittest.TestCase):
         min_z = _zmin(seated)
         self.assertGreaterEqual(min_z, -0.001)
         self.assertAlmostEqual(min_z, 0.0, places=2)
+
+    def test_fdm_stem_flush_no_protrusion(self):
+        kc = sculpt.KeycapConfig(slices=8)
+        seated = sculpt.build_test_keycap(
+            kc, include_supports=False, stem_inset=None)
+        seated_solids = seated.solids().vals()
+        self.assertEqual(len(seated_solids), 1)
+        solid = seated_solids[0]
+        self.assertTrue(solid.isValid())
+
+        self.assertGreaterEqual(_zmin(seated), -0.001)
+        self.assertAlmostEqual(_zmin(seated), 0.0, places=2)
+
+        # Just above the bed the outer skirt spans the ~18 mm keycap base and
+        # the stem is flush with it, so the stem must not protrude below.
+        section = _horizontal_section(solid, 0.05)
+        faces = section.faces().vals()
+        self.assertGreaterEqual(len(faces), 1)
+        bbox = section.val().BoundingBox()
+        self.assertAlmostEqual(bbox.xlen, 18.0, delta=0.5)
+        self.assertAlmostEqual(bbox.ylen, 18.0, delta=0.5)
+        stem_faces = [f for f in faces if f.BoundingBox().xlen < 10.0]
+        self.assertGreaterEqual(len(stem_faces), 1)
+
+    def test_fdm_stem_recessed_inset(self):
+        kc = sculpt.KeycapConfig(slices=8)
+        seated = sculpt.build_test_keycap(
+            kc, include_supports=False, stem_inset=0.5)
+        seated_solids = seated.solids().vals()
+        self.assertEqual(len(seated_solids), 1)
+        solid = seated_solids[0]
+        self.assertTrue(solid.isValid())
+
+        # The outer skirt is seated on the bed.
+        self.assertGreaterEqual(_zmin(seated), -0.001)
+        self.assertAlmostEqual(_zmin(seated), 0.0, places=2)
+
+        # At 0.1 mm the stem (recessed ~0.5 mm) is still absent, so only the
+        # outer skirt shell is sectioned.
+        below_stem = _horizontal_section(solid, 0.1)
+        self.assertEqual(len(below_stem.faces().vals()), 1)
+        bbox = below_stem.val().BoundingBox()
+        self.assertAlmostEqual(bbox.xlen, 18.0, delta=0.5)
+        self.assertAlmostEqual(bbox.ylen, 18.0, delta=0.5)
+
+        # Once above the inset, the stem cross-section appears separately.
+        above_stem = _horizontal_section(solid, 0.6)
+        self.assertGreater(len(above_stem.faces().vals()), 1)
+
+    def test_cli_fdm_stem_inset_step_export(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "inset.step"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "single",
+                    "--quality",
+                    "draft",
+                    "--fdm",
+                    "--stem-inset",
+                    "0.5",
+                    "--output",
+                    str(output),
+                ],
+                check=True,
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=180,
+            )
+
+            self.assertTrue(output.exists())
+            self.assertGreater(output.stat().st_size, 0)
+
+            imported = cq.importers.importStep(str(output))
+            imported_solids = imported.solids().vals()
+            self.assertEqual(len(imported_solids), 1)
+            self.assertTrue(imported_solids[0].isValid())
+            self.assertAlmostEqual(
+                min(s.BoundingBox().zmin for s in imported_solids),
+                0.0,
+                places=2,
+            )
 
     def test_make_rounded_rect_wire_zero_margin(self):
         wire = sculpt.make_rounded_rect_wire(10.0, 10.0, 5.0)
