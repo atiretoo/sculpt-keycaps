@@ -216,6 +216,7 @@ LG = LegendConfig()
 QUALITY = "production"
 INCLUDE_FN_ROW = False
 INCLUDE_SUPPORTS = True
+STEM_INSET: Optional[float] = None
 _QUALITY_PRESETS = {
     "draft":      {"slices": 8},
     "production": {"slices": 30},
@@ -1912,12 +1913,19 @@ def build_keycap(
     support_angle: Optional[float] = None,
     support_direction: Optional[int] = None,
     include_supports: bool = True,
+    stem_inset: Optional[float] = None,
 ) -> List[cq.Solid]:
 
 
     kb_h, sb_h = boot
     skirt_lift = max(0.0, min(KEYCAP_SKIRT_BOTTOM_LIFT, max(face_offset[2] - 0.1, 0.0)))
     skirt_z_base = kb_h + skirt_lift
+    if stem_inset is not None:
+        stem_z_base = skirt_z_base + stem_inset
+    elif not include_supports:
+        stem_z_base = max(sb_h, skirt_z_base + sc.base_lift)
+    else:
+        stem_z_base = sb_h + sc.base_lift
     skirt_face_offset = (face_offset[0], face_offset[1], face_offset[2] - skirt_lift)
     parts: List[cq.Solid] = []
 
@@ -1994,7 +2002,7 @@ def build_keycap(
     spacing = sc.base_spacing if unit >= 2.0 else 0.0
     stem_extra_h = face_offset[2] + kc.base_width
     with _trace_block("build_keycap.stem_build"):
-        stem_wp = make_stem(sc, height=stem_extra_h, spacing=spacing, lift=sb_h)
+        stem_wp = make_stem(sc, height=stem_extra_h, spacing=spacing, lift=stem_z_base)
     if stem_clip_sol is None:
         raise RuntimeError("build_keycap: stem clipping requires a valid cavity solid")
     with _trace_block("build_keycap.stem_clip"):
@@ -2010,7 +2018,7 @@ def build_keycap(
 
     with _trace_block("build_keycap.stem_body_fillet"):
         functional_body = _join_stem_to_body(
-            body, parts[body_index + 1:], sc, spacing, sb_h, inner_label, cav_sol)
+            body, parts[body_index + 1:], sc, spacing, stem_z_base, inner_label, cav_sol)
         parts[body_index:] = [functional_body]
 
     if not include_supports:
@@ -2276,6 +2284,7 @@ def _build_hand_solids(
     thumb_sweep: Optional[List[Tuple[float, float]]] = None,
     thumb_face_tilt: Optional[List[float]] = None,
     include_supports: bool = True,
+    stem_inset: Optional[float] = None,
 ) -> List[cq.Solid]:
 
 
@@ -2357,7 +2366,8 @@ def _build_hand_solids(
                                  inner_label=_label_sym, homing_bump=_is_homing,
                                  support_angle=_row_supports[j][i]["angle"],
                                  support_direction=_row_supports[j][i]["direction"],
-                                 include_supports=include_supports)
+                                 include_supports=include_supports,
+                                 stem_inset=stem_inset)
 
             dx = i * lc.unit
             dy = j * -lc.unit
@@ -2390,7 +2400,8 @@ def _build_hand_solids(
                              inner_label=_thumb_label, homing_bump=_is_homing_thumb,
                              support_angle=_thumb_supports[idx]["angle"],
                              support_direction=_thumb_supports[idx]["direction"],
-                             include_supports=include_supports)
+                             include_supports=include_supports,
+                             stem_inset=stem_inset)
         dx = base_x + idx * step_x
         for s in parts:
             all_solids.append(translate_solid(s, dx, thumb_y, 0))
@@ -2411,7 +2422,8 @@ def _build_hand_solids(
                                  inner_label="F"+_LABELS_MATRIX[0][i][1:],
                                  support_angle=_row_supports[0][i]["angle"],
                                  support_direction=_row_supports[0][i]["direction"],
-                                 include_supports=include_supports)
+                                 include_supports=include_supports,
+                                 stem_inset=stem_inset)
             fn_dy = lc.unit
             for s in parts:
                 all_solids.append(translate_solid(s, i * lc.unit, fn_dy, 0))
@@ -2432,6 +2444,7 @@ def build_layout(
     thumb_sweep: Optional[List[Tuple[float, float]]] = None,
     thumb_face_tilt: Optional[List[float]] = None,
     include_supports: bool = True,
+    stem_inset: Optional[float] = None,
 ) -> cq.Workplane:
 
 
@@ -2455,7 +2468,8 @@ def build_layout(
         left = _build_hand_solids(design, lc, kc, sc, False, include_fn,
                                   key_angles, key_height, key_face_tilt,
                                   thumb_sweep, thumb_face_tilt,
-                                  include_supports=include_supports)
+                                  include_supports=include_supports,
+                                  stem_inset=stem_inset)
         dx = -lc.unit * 3.5 if sidemask == 1 else -lc.unit * 5.5
         all_solids.extend(translate_solid(s, dx, 0, 0) for s in left)
 
@@ -2463,7 +2477,8 @@ def build_layout(
         right = _build_hand_solids(design, lc, kc, sc, True, include_fn,
                                    key_angles, key_height, key_face_tilt,
                                    thumb_sweep, thumb_face_tilt,
-                                   include_supports=include_supports)
+                                   include_supports=include_supports,
+                                   stem_inset=stem_inset)
         dx = -lc.unit * 2.5 if sidemask == 2 else lc.unit * 0.5
         all_solids.extend(translate_solid(s, dx, 0, 0) for s in right)
 
@@ -2478,7 +2493,8 @@ def build_layout(
 
 def build_test_keycap(kc: KeycapConfig = KC, sc: StemConfig = SC,
                       lc: LayoutConfig = LC,
-                      include_supports: bool = True) -> cq.Workplane:
+                      include_supports: bool = True,
+                      stem_inset: Optional[float] = None) -> cq.Workplane:
 
     solids = build_keycap(
         kc, sc,
@@ -2490,6 +2506,7 @@ def build_test_keycap(kc: KeycapConfig = KC, sc: StemConfig = SC,
         boot=(lc.boot_keycap, lc.boot_stem),
         face_tilt=lc.face_tilt,
         include_supports=include_supports,
+        stem_inset=stem_inset,
     )
     min_z = min(s.BoundingBox().zmin for s in solids)
     if not include_supports or min_z < -0.001:
@@ -2560,22 +2577,22 @@ if _is_cq_editor():
     _runtime_note(f"[Ergohaven] MODE={MODE!r}, QUALITY={QUALITY!r} (slices={_kc.slices}), INCLUDE_FN_ROW={INCLUDE_FN_ROW}, INCLUDE_SUPPORTS={INCLUDE_SUPPORTS}")
     try:
         if MODE == "single":
-            _result = build_test_keycap(_kc, include_supports=INCLUDE_SUPPORTS)
+            _result = build_test_keycap(_kc, include_supports=INCLUDE_SUPPORTS, stem_inset=STEM_INSET)
             _runtime_note(f"[Ergohaven] single keycap built OK")
             _show(_result, "test_keycap")
         elif MODE == "left":
             _runtime_note("[Ergohaven] building left hand layout...")
-            _result = build_layout(1, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
+            _result = build_layout(1, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS, stem_inset=STEM_INSET)
             _runtime_note(f"[Ergohaven] left hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "left_hand")
         elif MODE == "right":
             _runtime_note("[Ergohaven] building right hand layout...")
-            _result = build_layout(2, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
+            _result = build_layout(2, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS, stem_inset=STEM_INSET)
             _runtime_note(f"[Ergohaven] right hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "right_hand")
         elif MODE == "both":
             _runtime_note("[Ergohaven] building both hands layout...")
-            _result = build_layout(3, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS)
+            _result = build_layout(3, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=INCLUDE_SUPPORTS, stem_inset=STEM_INSET)
             _runtime_note(f"[Ergohaven] both hands built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "ergohaven")
         else:
@@ -2599,6 +2616,9 @@ elif __name__ == "__main__":
     parser.add_argument("--fdm", "--no-supports", dest="include_supports",
                         action="store_false", default=INCLUDE_SUPPORTS,
                         help="Build bare keycaps without print supports (FDM mode)")
+    parser.add_argument("--stem-inset", type=float, default=STEM_INSET,
+                        help="Stem bottom offset above keycap skirt bottom in mm "
+                             "(0=flush, >0=recessed; defaults to flush in --fdm mode)")
 
     parser.add_argument("--output", default=None, help="Output file (STEP/STL)")
     parser.add_argument("--slices", type=int, default=None,
@@ -2612,16 +2632,16 @@ elif __name__ == "__main__":
 
     try:
         if args.mode == "single":
-            result = build_test_keycap(kc, include_supports=args.include_supports)
+            result = build_test_keycap(kc, include_supports=args.include_supports, stem_inset=args.stem_inset)
             out = args.output or "test_keycap.step"
         elif args.mode == "left":
-            result = build_layout(1, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
+            result = build_layout(1, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports, stem_inset=args.stem_inset)
             out = args.output or "left_hand.step"
         elif args.mode == "right":
-            result = build_layout(2, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
+            result = build_layout(2, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports, stem_inset=args.stem_inset)
             out = args.output or "right_hand.step"
         else:
-            result = build_layout(3, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports)
+            result = build_layout(3, args.fn_row, kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT, include_supports=args.include_supports, stem_inset=args.stem_inset)
             out = args.output or "ergohaven_full.step"
 
         if out.endswith(".stl"):
